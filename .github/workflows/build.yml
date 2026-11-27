@@ -4,6 +4,15 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '留空则只构建；填写版本号（如 v2026.11.27）即构建并发布 Release'
+        required: false
+        type: string
+      release_title:
+        description: 'Release 标题（可选，默认用 tag）'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -42,7 +51,8 @@ jobs:
 
       - name: Download Mbed TLS
         run: |
-          curl -L https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v3.4.1.tar.gz |
+          curl -fL --retry 3 \
+            https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v3.4.1.tar.gz |
             tar -xz
           echo "MBEDTLS_DIR=$PWD/mbedtls-3.4.1" >> "$GITHUB_ENV"
 
@@ -62,7 +72,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/')
+    if: ${{ startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -75,9 +85,35 @@ jobs:
           path: release
           merge-multiple: true
 
-      - name: Create release
+      - name: Resolve release tag
+        id: meta
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=$REF_NAME" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or update release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >-
-          gh release create "$GITHUB_REF_NAME" release/* --generate-notes
-          --repo "$GITHUB_REPOSITORY"
+          TAG: ${{ steps.meta.outputs.tag }}
+          TITLE: ${{ inputs.release_title }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          files=(release/*)
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists, replacing assets"
+            gh release upload "$TAG" "${files[@]}" --clobber \
+              --repo "$GITHUB_REPOSITORY"
+          else
+            args=(--generate-notes --target "$SHA" --repo "$GITHUB_REPOSITORY")
+            if [ -n "$TITLE" ]; then args+=(--title "$TITLE"); fi
+            gh release create "$TAG" "${files[@]}" "${args[@]}"
+          fi
